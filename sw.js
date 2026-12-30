@@ -1,5 +1,5 @@
-/* Card2Phone service worker v2 — shell + chunks cache-first, .mp3 bypass */
-var CACHE='card2phone-v2';
+/* Card2Phone service worker v3 — shell + chunks cache-first, .mp3 bypass */
+var CACHE='card2phone-v3';
 var SHELL=['./','index.html','chunks/chunk-00.js','assets/icon-hd-512.png','assets/icon-hd-180.png'];
 self.addEventListener('install',function(e){e.waitUntil(caches.open(CACHE).then(function(c){return c.addAll(SHELL)}).then(function(){return self.skipWaiting()}))});
 self.addEventListener('activate',function(e){e.waitUntil(caches.keys().then(function(ks){return Promise.all(ks.map(function(k){return k===CACHE?null:caches.delete(k)}))}).then(function(){return self.clients.claim()}))});
