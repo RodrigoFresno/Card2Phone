@@ -21,15 +21,39 @@ window.__CHUNK=function(i,obj){window.__CHUNKD[i]=obj;
   document.querySelectorAll('[data-asset]').forEach(function(el){
     var n=el.getAttribute('data-asset');
     if(window.__AMAP[n]===i&&obj[n]&&el.getAttribute('src')!==window.__BLOBS[n])el.src=window.A(n);});};
+window.__WARMP={};
+function __chunkURL(i){return 'chunks/chunk-'+(i<10?'0':'')+i+'.js'}
 function __loadChunk(i){
   if(window.__CHUNKD[i])return Promise.resolve();
   if(window.__CHUNKP[i])return window.__CHUNKP[i];
+  if(window.__WARMP[i]){
+    /* o warm ja esta baixando este chunk pro cache: espera e carrega
+       do cache, sem baixar os mesmos ~5,6MB duas vezes */
+    window.__CHUNKP[i]=window.__WARMP[i].then(function(){
+      delete window.__CHUNKP[i];return __loadChunk(i)});
+    return window.__CHUNKP[i];
+  }
   window.__CHUNKP[i]=new Promise(function(res,rej){
     var s=document.createElement('script');
-    s.src='chunks/chunk-'+(i<10?'0':'')+i+'.js';
+    try{s.fetchPriority='low'}catch(e){}
+    s.src=__chunkURL(i);
     s.onload=function(){res()};s.onerror=function(){delete window.__CHUNKP[i];rej(new Error('chunk '+i))};
     document.head.appendChild(s);});
   return window.__CHUNKP[i];}
+/* Baixa o chunk so pro cache do service worker (sem executar/parsear
+   nem segurar ~5,6MB de base64 na memoria): quando a categoria abrir,
+   o script vem do cache local, sem rede. */
+function __warmFetch(i){
+  if(window.__CHUNKD[i])return Promise.resolve();
+  if(window.__WARMP[i])return window.__WARMP[i];
+  if(!window.fetch)return Promise.resolve();
+  var p=fetch(__chunkURL(i),{priority:'low'})
+    .then(function(r){return r.arrayBuffer()})
+    .then(function(){},function(){});
+  window.__WARMP[i]=p;
+  p.then(function(){delete window.__WARMP[i]});
+  return p;
+}
 window.A=function(name){
   var i=window.__AMAP[name];
   if(i==null)return 'assets/'+name;
@@ -56,32 +80,67 @@ function __scan(){document.querySelectorAll('img[data-asset]').forEach(function(
   if(cur===window.__BLOBS[n])return;
   if(cur===__PH&&!window.__CHUNKD[window.__AMAP[n]])return; /* __CHUNK swaps it in on arrival */
   el.src=window.A(n);});}
-/* Background warm-up, called only after the menu opens: fetch+parse the
-   Pro/card chunks (1-7, ~5,9MB each) one at a time in idle time and
-   pre-decode the priority objects' blobs, so opening a category no
-   longer waits on download+parse+decode. The SW caches each chunk,
-   so this is a one-time cost. Currency chunks (8-17) stay on demand. */
+/* Background warm-up, called only after the menu opens (never on
+   entry, saveData respected by the caller): TODOS os chunks, um a
+   um em tempo ocioso, pausado durante o truque.
+   - Chunks das grades (Pro/cartas/cantos/moedas adicionadas) sao
+     executados na ordem 1..7 primeiro, e cada imagem da grade e
+     pre-decodificada (blob + img.decode, 3 por vez) assim que o
+     chunk dela chega -- nao espera baixar tudo pra comecar. Antes
+     so criava o blob de 85 objetos depois de baixar os chunks
+     1-7, entao a grade ainda decodificava tudo na hora do toque.
+   - Os chunks restantes (moedas, 8-17) sao baixados so pro cache
+     do service worker: abrir qualquer moeda depois nao espera rede.
+   O service worker guarda cada chunk, entao e custo de uma vez. */
 window.__warmAssets=function(files){
-  var queue=[],seen={};
-  (files||[]).forEach(function(f){var i=window.__AMAP[f];
-    if(i>0&&!seen[i]){seen[i]=1;queue.push(i)}});
-  [1,2,3,4,5,6,7].forEach(function(i){if(!seen[i]){seen[i]=1;queue.push(i)}});
-  var fi=0;
+  files=files||[];
+  var seen={},encountered=[];
+  files.forEach(function(f){var i=window.__AMAP[f];
+    if(i>0&&!seen[i]){seen[i]=1;encountered.push(i)}});
+  var prio=[];
+  [1,2,3,4,5,6,7].forEach(function(i){if(seen[i])prio.push(i)});
+  encountered.forEach(function(i){if(i>7)prio.push(i)});
+  var queue=prio.map(function(i){return{i:i,exec:true}});
+  for(var i=1;i<=17;i++)if(!seen[i])queue.push({i:i,exec:false});
   function idle(fn){
-    if(window.requestIdleCallback)requestIdleCallback(fn,{timeout:3000});
-    else setTimeout(fn,250);
+    if(window.requestIdleCallback)requestIdleCallback(fn,{timeout:700});
+    else setTimeout(fn,60);
   }
-  function decodeBatch(){
-    var n=0;
-    while(fi<files.length&&n<8){var f=files[fi++];n++;
-      if(window.__CHUNKD[window.__AMAP[f]])window.A(f);}
-    if(fi<files.length)idle(decodeBatch);
+  function trickOn(){var t=document.getElementById('trick');
+    return !!(t&&t.classList.contains('on'))}
+  /* pre-decode das grades, independente do download dos chunks */
+  var pending=files.slice(),decoding=0;
+  function decodePump(){
+    if(!pending.length)return;
+    if(trickOn()){setTimeout(decodePump,900);return}
+    var started=false;
+    while(decoding<3){
+      var idx=-1;
+      for(var j=0;j<pending.length&&j<80;j++){
+        var ci=window.__AMAP[pending[j]];
+        if(ci==null||ci<=0||window.__CHUNKD[ci]){idx=j;break}
+      }
+      if(idx<0)break;
+      var f=pending.splice(idx,1)[0];
+      decoding++;started=true;
+      (function(file){
+        var img=new Image();img.decoding='async';
+        var done=function(){decoding--;idle(decodePump)};
+        img.src=window.A(file);
+        if(img.decode)img.decode().then(done,done);
+        else{img.onload=done;img.onerror=done}
+      })(f);
+    }
+    if(!started&&decoding===0)setTimeout(decodePump,250);
   }
+  idle(decodePump);
+  /* chunks um a um: prioritarios executam, o resto vai pro cache */
   (function next(){
-    if(!queue.length){idle(decodeBatch);return}
-    var i=queue.shift();
-    if(window.__CHUNKD[i]){idle(next);return}
-    __loadChunk(i).then(function(){idle(next)},function(){idle(next)});
+    if(!queue.length)return;
+    if(trickOn()){setTimeout(next,900);return}
+    var job=queue.shift();
+    var p=job.exec?__loadChunk(job.i):__warmFetch(job.i);
+    Promise.resolve(p).then(function(){idle(next)},function(){idle(next)});
   })();
 };
 document.addEventListener('DOMContentLoaded',function(){__scan();window.__applyBg();
@@ -583,7 +642,7 @@ function renderCats(){$('cats').innerHTML=CATS.map(function(c){
   return '<button class="cat'+(state.cat===c.id?' sel':'')+'" data-cat="'+c.id+'"><img data-asset="'+c.icon+'" src="'+A(c.icon)+'" alt="">'+c.short+'</button>'}).join('');
   document.querySelectorAll('.cat').forEach(function(b){b.addEventListener('click',function(){
     state.cat=b.getAttribute('data-cat');save();renderCats();renderGrid();$('gridWrap').scrollTop=0;})});}
-function cellHTML(cat,o){return '<button class="cell'+(state.selected.file===o.file?' sel':'')+'" data-file="'+esc(o.file)+'" data-cat="'+cat+'" data-name="'+esc(o.name)+'" data-sound="'+o.sound+'"><img loading="lazy" decoding="async" data-asset="'+esc(o.file)+'" src="'+A(o.file)+'" alt="'+esc(o.name)+'"><span>'+esc(o.name)+'</span></button>'}
+function cellHTML(cat,o){return '<button class="cell'+(state.selected.file===o.file?' sel':'')+'" data-file="'+esc(o.file)+'" data-cat="'+cat+'" data-name="'+esc(o.name)+'" data-sound="'+o.sound+'"><img decoding="async" data-asset="'+esc(o.file)+'" src="'+A(o.file)+'" alt="'+esc(o.name)+'"><span>'+esc(o.name)+'</span></button>'}
 var gridToken=0;
 function bindCells(){
   document.querySelectorAll('.cell:not([data-bound])').forEach(function(cell){
@@ -629,7 +688,7 @@ function renderGrid(){var cat=state.cat;
     if(html)grid.insertAdjacentHTML('beforeend',html);
     bindCells();
     if(idx<items.length){
-      if(window.requestIdleCallback)requestIdleCallback(appendBatch,{timeout:500});
+      if(window.requestIdleCallback)requestIdleCallback(appendBatch,{timeout:150});
       else setTimeout(appendBatch,40);
     }
   }
@@ -637,33 +696,58 @@ function renderGrid(){var cat=state.cat;
 }
 
 /* ---------- background warm-up (after the menu opens, never entry) ----------
-   Published build: window.__warmAssets preloads the asset chunks
-   (Pro + cards first) one at a time in idle time; the service worker
-   caches them, so later category opens skip the download. Preview:
-   warm the browser cache with the same objects' images. */
+   Published build: window.__warmAssets preloads ALL asset chunks
+   (Pro + cards executed first, the rest fetched into the service
+   worker cache) one at a time in idle time and pre-decodes every
+   grid image, so category opens skip download+parse+decode.
+   Preview: download + decode the same objects' images. */
 var warmScheduled=false;
 function scheduleWarm(){
   if(warmScheduled)return;warmScheduled=true;
   var conn=navigator.connection;
   if(conn&&conn.saveData)return;
-  var files=[state.selected.file];
-  DATA.pro.slice(0,56).forEach(function(o){files.push(o.file)});
-  DATA.foldedBacks.slice(0,28).forEach(function(o){files.push(o.file)});
+  /* TODOS os objetos das grades, na ordem em que o Rodrigo abre:
+     selecionado, favoritos, Pro inteiro, cartas, cantos e as moedas
+     adicionadas. Antes eram so 56 do Pro + 28 versos, e o resto
+     baixava/decodificava na hora do toque na categoria. */
+  var files=[],seen={};
+  function add(f){if(f&&!seen[f]){seen[f]=1;files.push(f)}}
+  add(state.selected.file);
+  state.favorites.forEach(function(o){add(o.file)});
+  [DATA.pro,DATA.foldedBacks,DATA.fullBacks,DATA.facesFolded,
+   DATA.facesFull,DATA.corners].forEach(function(list){
+    list.forEach(function(o){add(o.file)})});
+  state.addedCurrencies.forEach(function(code){
+    var c=DATA.currencies[code];if(c)c.objects.forEach(function(o){add(o.file)})});
+  function idle(fn){
+    if(window.requestIdleCallback)requestIdleCallback(fn,{timeout:700});
+    else setTimeout(fn,60);
+  }
   function go(){
     if(window.__warmAssets){window.__warmAssets(files);return}
-    var i=0;
-    (function next(){
+    /* Preview: baixa E decodifica em segundo plano, 3 por vez,
+       prioridade baixa, pausado durante o truque. */
+    var i=0,active=0;
+    function pump(){
       if(i>=files.length)return;
-      var img=new Image();img.decoding='async';
-      try{img.fetchPriority='low'}catch(e){}
-      img.onload=img.onerror=function(){
-        if(window.requestIdleCallback)requestIdleCallback(next,{timeout:800});
-        else setTimeout(next,30)};
-      img.src='assets/'+files[i++];
-    })();
+      var t=document.getElementById('trick');
+      if(t&&t.classList.contains('on')){setTimeout(pump,900);return}
+      while(active<3&&i<files.length){
+        active++;
+        (function(file){
+          var img=new Image();img.decoding='async';
+          try{img.fetchPriority='low'}catch(e){}
+          var done=function(){active--;idle(pump)};
+          img.src='assets/'+file;
+          if(img.decode)img.decode().then(done,done);
+          else{img.onload=done;img.onerror=done}
+        })(files[i++]);
+      }
+    }
+    idle(pump);
   }
-  if(window.requestIdleCallback)requestIdleCallback(go,{timeout:2500});
-  else setTimeout(go,1200);
+  if(window.requestIdleCallback)requestIdleCallback(go,{timeout:800});
+  else setTimeout(go,350);
 }
 
 /* ---------- settings ---------- */
@@ -1105,6 +1189,32 @@ trickEl.addEventListener('pointerdown',function(e){
   }
   try{trickEl.setPointerCapture(e.pointerId)}catch(err){}
 });
+/* Arrastar pra fora = sumir: o gesto da magica (segurou o objeto,
+   puxou pro canto/borda como quem tira de tras do celular). A regra
+   antiga exigia o CENTRO do objeto 10px alem da tela -- impossivel
+   segurando pelo meio, porque o dedo nao sai da tela: nunca sumia.
+   Agora some quando o dedo chega na faixa da borda (36px) ou do
+   canto (64px) puxando pra fora, ou quando o centro do objeto
+   encosta na borda (segurou pela ponta oposta). Exige viagem pra
+   fora desde onde pegou (18px): pegar o objeto descansando no
+   canto e puxar pra dentro nao some, e arrastar no meio da tela
+   so move o objeto. */
+function dragOutVanish(px,py,st){
+  if(!downInfo)return false;
+  var EDGE=36,CORNER=64,PUSH=18;
+  var goL=px<=downInfo.x-PUSH,goR=px>=downInfo.x+PUSH,
+      goT=py<=downInfo.y-PUSH,goB=py>=downInfo.y+PUSH;
+  if((px<=EDGE&&goL)||(px>=st.w-EDGE&&goR)||
+     (py<=EDGE&&goT)||(py>=st.h-EDGE&&goB))return true;
+  if((px<=CORNER&&py<=CORNER&&goL&&goT)||
+     (px>=st.w-CORNER&&py<=CORNER&&goR&&goT)||
+     (px<=CORNER&&py>=st.h-CORNER&&goL&&goB)||
+     (px>=st.w-CORNER&&py>=st.h-CORNER&&goR&&goB))return true;
+  var mx=Math.min(20,trick.w*0.175),my=Math.min(20,trick.h*0.175);
+  if((trick.x<=mx&&goL)||(trick.x>=st.w-mx&&goR)||
+     (trick.y<=my&&goT)||(trick.y>=st.h-my&&goB))return true;
+  return false;
+}
 trickEl.addEventListener('pointermove',function(e){
   if(!trick.active)return;
   var st=stageSize(),px=e.clientX-st.left,py=e.clientY-st.top;
@@ -1122,12 +1232,22 @@ trickEl.addEventListener('pointermove',function(e){
     trick.x=px-trick.dragDX;trick.y=py-trick.dragDY;
     trick.angle+=trick.vx*0.0006;
     drawTrick();
-    if(trick.x<-10||trick.x>st.w+10||trick.y<-10||trick.y>st.h+10){
+    if(dragOutVanish(px,py,st)){
       vanish();downInfo=null;if(gesture)gesture.invalid=true}
   }
 });
 function trickPointerEnd(e,cancelled){
   if(!pointers[e.pointerId])return;
+  /* soltou -- ou o iOS cancelou o toque na borda -- ja puxando pra
+     fora: some mesmo sem o ultimo pointermove */
+  if(trick.active&&trick.dragging&&trick.visible&&pointerCount()===1&&
+     (e.clientX||e.clientY)){
+    var st=stageSize();
+    if(dragOutVanish(e.clientX-st.left,e.clientY-st.top,st)){
+      vanish();delete pointers[e.pointerId];
+      gesture=null;downInfo=null;return;
+    }
+  }
   delete pointers[e.pointerId];
   if(pointerCount()>0)return; /* wait for every finger to lift */
   var g=gesture;gesture=null;
@@ -1255,7 +1375,7 @@ show('home');lockSetX(0);
 window.__c2p={state:state,trick:trick,handleMotion:handleMotion,shakeThreshold:shakeThreshold,
   defaultFrac:defaultFrac,sizeMult:sizeMult,setSizeMult:setSizeMult,enterTrick:enterTrick,
   appear:appear,exitTrick:exitTrick,requestMotionPermission:requestMotionPermission,
-  motionState:function(){return motionState},unlockApp:unlockApp,show:show,selectObj:selectObj,refreshPreview:refreshPreview,slideSnd:slideSnd,lockState:lockState};
+  motionState:function(){return motionState},unlockApp:unlockApp,show:show,selectObj:selectObj,refreshPreview:refreshPreview,slideSnd:slideSnd,lockState:lockState,vanish:vanish,dragOutVanish:dragOutVanish};
 </script>
 <script>
 if ('serviceWorker' in navigator) {
