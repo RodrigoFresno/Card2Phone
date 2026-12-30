@@ -745,15 +745,19 @@ function vanish(){
    the wall it was resting on. A real coin/card inside the phone is
    HEAVY: strong gravity, an almost dead thud on impact (pum), at
    most one small heavy re-bounce, then it settles in the corner.
-   - Gravity 2400 px/s^2 both axes (was 1500, vertical weakened
-     x0.85), exact tilt vector sin(gamma)/sin(beta), magnitude
-     capped at 1g, sensor-smoothed (tau 35ms) so jitter never
-     kicks it. Same gravity for every object; cards only get a
+   - Gravity 9500 px/s^2 both axes (Rodrigo: 2400 fell in slow
+     motion, 0.63s for half the screen; now 0.31s, a metal object
+     dropping inside the phone), exact tilt vector
+     sin(gamma)/sin(beta), magnitude capped at 1g, sensor barely
+     smoothed (tau 8ms, was 35ms) so tilt answers at once with
+     no delay. Same gravity for every object; cards only get a
      bit more air drag / friction than metal, still heavy.
    - Restitution 0.10 metal / 0.06 paper (was 0.55), and below
      150 px/s impact there is NO bounce at all: resting contact.
-   - Contact friction: static mu 0.22/0.38 holds it in the corner
-     until the tilt is real, kinetic mu 0.16/0.30 bleeds the slide.
+   - Contact friction: static mu 0.06/0.14 only holds it with the
+     phone practically straight (breaks free past ~3deg metal /
+     ~8deg paper; was 12/21deg, which read as delay), kinetic
+     mu 0.04/0.08 barely bleeds the slide.
      On a hard impact the tangential speed also loses ~30-40%.
    - Rotation has inertia: spin only from impacts (x0.0035, was
      x0.01 plus continuous in-air coupling), capped, damped fast.
@@ -761,8 +765,8 @@ function vanish(){
      by impact force: pum, pum (weaker), settled. No chatter.
    Integrated in 120Hz substeps so fast falls hit cleanly. */
 var PHYS={
-  metal:{rest:0.10,tang:0.72,drag:0.12,muS:0.22,muK:0.16,angDrag:2.2,spin:0.0035},
-  paper:{rest:0.06,tang:0.60,drag:0.55,muS:0.38,muK:0.30,angDrag:3.5,spin:0.0025}
+  metal:{rest:0.10,tang:0.72,drag:0.12,muS:0.06,muK:0.04,angDrag:2.2,spin:0.0035},
+  paper:{rest:0.06,tang:0.60,drag:0.25,muS:0.14,muK:0.08,angDrag:3.5,spin:0.0025}
 };
 function physParams(){return state.selected.sound==='metal'?PHYS.metal:PHYS.paper}
 function frictionAccel(at,vt,gn,P){
@@ -808,7 +812,7 @@ function physStep(h,st){
   trick.vx+=ax*h;trick.vy+=ay*h;
   var dr=Math.exp(-P.drag*h);trick.vx*=dr;trick.vy*=dr;
   var sp=Math.hypot(trick.vx,trick.vy);
-  if(sp>1900){trick.vx*=1900/sp;trick.vy*=1900/sp}
+  if(sp>4600){trick.vx*=4600/sp;trick.vy*=4600/sp} /* teto acima do impacto de queda cheia (~3600) */
   trick.x+=trick.vx*h;trick.y+=trick.vy*h;
   trick.angle+=trick.angVel*h;
   trick.angVel*=Math.exp(-P.angDrag*h);
@@ -824,7 +828,7 @@ function physics(t){
   var dt=Math.min(0.033,(t-trick.lastT)/1000||0.016);trick.lastT=t;
   if(trick.visible&&!trick.dragging){
     var st=stageSize();
-    var k=1-Math.exp(-dt/0.035); /* smooth the sensor, keep it responsive */
+    var k=1-Math.exp(-dt/0.008); /* quase direto do sensor: sem delay pra cair */
     trick.gx+=(trick.gxT-trick.gx)*k;
     trick.gy+=(trick.gyT-trick.gy)*k;
     var steps=Math.max(1,Math.ceil(dt/0.00834)),h=dt/steps;
@@ -897,7 +901,7 @@ window.addEventListener('deviceorientation',function(e){
   motionState='granted'; /* real events: permission is in hand */
   if(!trick.active)return;
   var gamma=e.gamma||0,beta=e.beta||0;
-  var G=2400; /* strong, same on both axes: heavy, not floaty */
+  var G=9500; /* metal caindo dentro do celular: meia tela em ~0,31s */
   var sx=Math.sin(gamma*Math.PI/180),sy=Math.sin(beta*Math.PI/180);
   var m=Math.hypot(sx,sy);
   if(m>1){sx/=m;sy/=m} /* gravity magnitude never exceeds 1g */
@@ -1159,25 +1163,33 @@ lockBtn.addEventListener('keydown',function(e){
 function fitAppHeight(){
   var h=(window.visualViewport&&window.visualViewport.height)||window.innerHeight;
   /* iOS standalone + black-translucent: a pagina sobe pra tras do relogio, mas
-     visualViewport/innerHeight voltam SEM a faixa do status (tela - safe-area-top),
-     entao o #app nascia curto e sobrava faixa preta. Altura fisica cheia =
-     viewport + safe-area-top, limitada a altura real da tela (screen). */
+     visualViewport/innerHeight voltam SEM a faixa do status E sem a faixa do
+     indicador de inicio (tela - safe-area-top - safe-area-bottom). Somar so o
+     topo deixava o #app 34px curto e a faixa preta voltou EMBAIXO. No modo
+     tela inicial a altura certa e a tela fisica inteira (screen), do pixel 0
+     atras das horas ate o ultimo pixel de baixo; o fundo cobre tudo e so o
+     conteudo util respeita as safe-areas. A trava phys-h<=safeTop+safeBottom
+     evita esticar numa janela standalone de desktop menor que a tela. */
   var standalone=window.navigator.standalone===true||(window.matchMedia&&window.matchMedia('(display-mode: standalone)').matches);
   if(h&&standalone&&document.body){
     var probe=document.createElement('div');
-    probe.style.cssText='position:fixed;top:0;left:0;padding-top:env(safe-area-inset-top,0px);visibility:hidden;pointer-events:none';
+    probe.style.cssText='position:fixed;top:0;left:0;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);visibility:hidden;pointer-events:none';
     document.body.appendChild(probe);
-    var safeTop=parseFloat(getComputedStyle(probe).paddingTop)||0;
+    var cs=getComputedStyle(probe);
+    var safeTop=parseFloat(cs.paddingTop)||0;
+    var safeBottom=parseFloat(cs.paddingBottom)||0;
     probe.remove();
     var phys=window.innerWidth>window.innerHeight?Math.min(screen.width,screen.height):Math.max(screen.width,screen.height);
-    h=Math.max(h,Math.min(h+safeTop,phys||h+safeTop));
+    if(phys&&phys>=h&&phys-h<=safeTop+safeBottom+4)h=phys;
+    else h=Math.max(h,Math.min(h+safeTop+safeBottom,phys||h+safeTop+safeBottom));
   }
   if(h)document.documentElement.style.setProperty('--app-h',Math.round(h)+'px');
 }
 fitAppHeight();
 if(window.visualViewport)window.visualViewport.addEventListener('resize',fitAppHeight);
 window.addEventListener('resize',function(){fitAppHeight();if(!$('lock').classList.contains('gone'))lockSetX(lockState.x);layoutPreviewObj();layoutEditorObj()});
-window.addEventListener('orientationchange',function(){setTimeout(fitAppHeight,60)});
+window.addEventListener('orientationchange',function(){setTimeout(fitAppHeight,60);setTimeout(fitAppHeight,320)});
+window.addEventListener('load',function(){fitAppHeight();setTimeout(fitAppHeight,320)});
 
 /* ---------- boot ---------- */
 renderCats();renderGrid();refreshPreview();
