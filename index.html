@@ -20,7 +20,7 @@ function __mime(n){return /\.mp3$/i.test(n)?'audio/mpeg':/\.png$/i.test(n)?'imag
 window.__CHUNK=function(i,obj){window.__CHUNKD[i]=obj;
   document.querySelectorAll('[data-asset]').forEach(function(el){
     var n=el.getAttribute('data-asset');
-    if(window.__AMAP[n]===i&&obj[n])el.src=window.A(n);});};
+    if(window.__AMAP[n]===i&&obj[n]&&el.getAttribute('src')!==window.__BLOBS[n])el.src=window.A(n);});};
 function __loadChunk(i){
   if(window.__CHUNKD[i])return Promise.resolve();
   if(window.__CHUNKP[i])return window.__CHUNKP[i];
@@ -40,6 +40,7 @@ window.A=function(name){
     var bin=atob(d[name]),bytes=new Uint8Array(bin.length);
     for(var k=0;k<bin.length;k++)bytes[k]=bin.charCodeAt(k);
     window.__BLOBS[name]=URL.createObjectURL(new Blob([bytes],{type:__mime(name)}));
+    delete d[name]; /* blob cached for the session; free the base64 */
     return window.__BLOBS[name];}
   __loadChunk(i).catch(function(){});
   return __PH;};
@@ -51,8 +52,38 @@ window.__applyBg=function(){
   var pv=document.getElementById('preview');if(pv&&!window.__bgPhoto)pv.style.background="url("+window.A('preview_shade@2x.webp')+") center/cover no-repeat";
   var sb=document.getElementById('startBtn');if(sb)sb.style.background="url("+window.A('start_button@2x.webp')+") center/100% 100% no-repeat";};
 function __scan(){document.querySelectorAll('img[data-asset]').forEach(function(el){
-  var n=el.getAttribute('data-asset');
-  if(el.getAttribute('src')!==window.__BLOBS[n])el.src=window.A(n);});}
+  var n=el.getAttribute('data-asset'),cur=el.getAttribute('src');
+  if(cur===window.__BLOBS[n])return;
+  if(cur===__PH&&!window.__CHUNKD[window.__AMAP[n]])return; /* __CHUNK swaps it in on arrival */
+  el.src=window.A(n);});}
+/* Background warm-up, called only after the menu opens: fetch+parse the
+   Pro/card chunks (1-7, ~5,9MB each) one at a time in idle time and
+   pre-decode the priority objects' blobs, so opening a category no
+   longer waits on download+parse+decode. The SW caches each chunk,
+   so this is a one-time cost. Currency chunks (8-17) stay on demand. */
+window.__warmAssets=function(files){
+  var queue=[],seen={};
+  (files||[]).forEach(function(f){var i=window.__AMAP[f];
+    if(i>0&&!seen[i]){seen[i]=1;queue.push(i)}});
+  [1,2,3,4,5,6,7].forEach(function(i){if(!seen[i]){seen[i]=1;queue.push(i)}});
+  var fi=0;
+  function idle(fn){
+    if(window.requestIdleCallback)requestIdleCallback(fn,{timeout:3000});
+    else setTimeout(fn,250);
+  }
+  function decodeBatch(){
+    var n=0;
+    while(fi<files.length&&n<8){var f=files[fi++];n++;
+      if(window.__CHUNKD[window.__AMAP[f]])window.A(f);}
+    if(fi<files.length)idle(decodeBatch);
+  }
+  (function next(){
+    if(!queue.length){idle(decodeBatch);return}
+    var i=queue.shift();
+    if(window.__CHUNKD[i]){idle(next);return}
+    __loadChunk(i).then(function(){idle(next)},function(){idle(next)});
+  })();
+};
 document.addEventListener('DOMContentLoaded',function(){__scan();window.__applyBg();
   new MutationObserver(function(){__scan()}).observe(document.body,{childList:true,subtree:true});});
 </script>
@@ -192,7 +223,7 @@ input[type=range].set{width:100%;height:40px;accent-color:#4d9bd8}
 #lockSymbol{width:min(90vw,358px);max-height:56dvh;object-fit:contain;filter:drop-shadow(0 22px 30px rgba(0,0,0,.75));position:relative;z-index:2}
 #lockGlow{width:min(92vw,400px);height:40px;object-fit:fill;opacity:.85;margin-top:-26px;pointer-events:none}
 #lockLogo{width:min(94vw,430px);margin-top:3dvh;max-width:100%;flex:none;filter:drop-shadow(0 3px 8px rgba(0,0,0,.8))}
-#lock.unlocking{transform:translateY(-100%);opacity:.96}
+#lock.unlocking{transform:translateY(-100%);opacity:.96;pointer-events:none}
 #lockBottom{position:absolute;left:0;right:0;bottom:0;padding:16px 14px calc(18px + max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px)));background:linear-gradient(180deg,rgba(38,38,44,.94),rgba(12,12,16,.92) 55%,rgba(8,8,11,.96));-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);box-shadow:inset 0 1px 0 rgba(255,255,255,.28),inset 0 -1px 0 rgba(0,0,0,.65);transition:transform .48s cubic-bezier(.6,0,.3,1)}
 #lockTrack{position:relative;height:52px;border-radius:14px;background:linear-gradient(180deg,rgba(0,0,0,.55),rgba(0,0,0,.38));box-shadow:inset 0 2px 7px rgba(0,0,0,.85),inset 0 -1px 0 rgba(255,255,255,.22),0 1px 0 rgba(255,255,255,.14)}
 #lockText{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding-left:74px;font-size:clamp(15px,4.85vw,20px);font-weight:300;letter-spacing:.01em;white-space:nowrap;background:linear-gradient(100deg,#8b929c 20%,#8b929c 38%,#ffffff 50%,#8b929c 62%,#8b929c 80%);background-size:220% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:lockShimmer 2.6s linear infinite;pointer-events:none}
@@ -336,11 +367,18 @@ function save(){try{localStorage.setItem(LS,JSON.stringify(state))}catch(e){}}
 
 /* ---------- photo in IndexedDB ---------- */
 var bgURL=null;
-function idb(cb){var r=indexedDB.open('card2phone',1);r.onupgradeneeded=function(){r.result.createObjectStore('kv')};
-  r.onsuccess=function(){cb(r.result)};r.onerror=function(){cb(null)}}
-function photoSave(blob,cb){idb(function(db){if(!db)return cb&&cb();
-  var tx=db.transaction('kv','readwrite');tx.objectStore('kv').put(blob,'bg');
-  tx.oncomplete=function(){cb&&cb()};tx.onerror=function(){cb&&cb()}})}
+function idb(cb){var done=false;function once(db){if(done)return;done=true;cb(db)}
+  /* iOS standalone can leave an IDB open hanging after system sheets;
+     the photo flow must never wait on it forever */
+  setTimeout(function(){once(null)},3000);
+  var r;try{r=indexedDB.open('card2phone',1)}catch(e){once(null);return}
+  r.onupgradeneeded=function(){r.result.createObjectStore('kv')};
+  r.onsuccess=function(){once(r.result)};r.onerror=function(){once(null)};r.onblocked=function(){once(null)}}
+function photoSave(blob,cb){var done=false;function once(){if(done)return;done=true;cb&&cb()}
+  setTimeout(once,3000);
+  idb(function(db){if(!db)return once();
+  try{var tx=db.transaction('kv','readwrite');tx.objectStore('kv').put(blob,'bg');
+  tx.oncomplete=once;tx.onerror=once;tx.onabort=once}catch(e){once()}})}
 function photoLoad(cb){idb(function(db){if(!db)return cb(null);
   var rq=db.transaction('kv').objectStore('kv').get('bg');
   rq.onsuccess=function(){cb(rq.result||null)};rq.onerror=function(){cb(null)}})}
@@ -545,7 +583,14 @@ function renderCats(){$('cats').innerHTML=CATS.map(function(c){
   return '<button class="cat'+(state.cat===c.id?' sel':'')+'" data-cat="'+c.id+'"><img data-asset="'+c.icon+'" src="'+A(c.icon)+'" alt="">'+c.short+'</button>'}).join('');
   document.querySelectorAll('.cat').forEach(function(b){b.addEventListener('click',function(){
     state.cat=b.getAttribute('data-cat');save();renderCats();renderGrid();$('gridWrap').scrollTop=0;})});}
-function cellHTML(cat,o){return '<button class="cell'+(state.selected.file===o.file?' sel':'')+'" data-file="'+esc(o.file)+'" data-cat="'+cat+'" data-name="'+esc(o.name)+'" data-sound="'+o.sound+'"><img loading="lazy" data-asset="'+esc(o.file)+'" src="'+A(o.file)+'" alt="'+esc(o.name)+'"><span>'+esc(o.name)+'</span></button>'}
+function cellHTML(cat,o){return '<button class="cell'+(state.selected.file===o.file?' sel':'')+'" data-file="'+esc(o.file)+'" data-cat="'+cat+'" data-name="'+esc(o.name)+'" data-sound="'+o.sound+'"><img loading="lazy" decoding="async" data-asset="'+esc(o.file)+'" src="'+A(o.file)+'" alt="'+esc(o.name)+'"><span>'+esc(o.name)+'</span></button>'}
+var gridToken=0;
+function bindCells(){
+  document.querySelectorAll('.cell:not([data-bound])').forEach(function(cell){
+    cell.setAttribute('data-bound','1');
+    cell.addEventListener('click',function(){
+      selectObj(cell.getAttribute('data-cat'),{file:cell.getAttribute('data-file'),name:cell.getAttribute('data-name'),sound:cell.getAttribute('data-sound')});});});
+}
 function renderGrid(){var cat=state.cat;
   var meta=CATS.filter(function(c){return c.id===cat})[0];
   $('gridTitle').textContent=meta.label;
@@ -556,21 +601,69 @@ function renderGrid(){var cat=state.cat;
   else if(cat==='moedas'){act.style.display='block';act.textContent='Adicionar Moeda';
     act.onclick=function(){renderCurrencies();show('currencies',true)};}
   else act.style.display='none';
-  var html='';
+  /* Progressive render: the first screenful lands synchronously so the
+     category opens instantly; the rest (113 Pro objects, each a chunk
+     download + base64 decode + webp decode in the published build)
+     fills in during idle time instead of blocking the tap. */
+  var items=[];
   if(cat==='favoritos'){
-    html=state.favorites.length?state.favorites.map(function(o){return cellHTML(o.cat,o)}).join('')
-      :'<div class="empty">Toque no coração para tornar um objeto favorito.<br>Os favoritos aparecem aqui.</div>';
+    if(state.favorites.length)state.favorites.forEach(function(o){items.push({cat:o.cat,o:o})});
+    else items.push({html:'<div class="empty">Toque no coração para tornar um objeto favorito.<br>Os favoritos aparecem aqui.</div>'});
   }else if(cat==='moedas'){
-    if(!state.addedCurrencies.length)html='<div class="empty">Nenhuma moeda adicionada.<br>Toque em Adicionar Moeda.</div>';
+    if(!state.addedCurrencies.length)items.push({html:'<div class="empty">Nenhuma moeda adicionada.<br>Toque em Adicionar Moeda.</div>'});
     state.addedCurrencies.forEach(function(code){var c=DATA.currencies[code];if(!c)return;
-      html+='<div class="secHead">'+(c.flag?'<img data-asset="'+c.flag+'" src="'+A(c.flag)+'" alt="">':'<span>'+code+'</span>')+esc(c.name)+' <span style="color:#9aa0ad;font-weight:400">'+code+'</span></div>';
-      html+=c.objects.map(function(o){return cellHTML('moedas',o)}).join('');});
+      items.push({html:'<div class="secHead">'+(c.flag?'<img data-asset="'+c.flag+'" src="'+A(c.flag)+'" alt="">':'<span>'+code+'</span>')+esc(c.name)+' <span style="color:#9aa0ad;font-weight:400">'+code+'</span></div>'});
+      c.objects.forEach(function(o){items.push({cat:'moedas',o:o})});});
   }else{
-    html=CATDATA[cat].map(function(o){return cellHTML(cat,o)}).join('');
+    CATDATA[cat].forEach(function(o){items.push({cat:cat,o:o})});
   }
-  $('grid').innerHTML=html;
-  document.querySelectorAll('.cell').forEach(function(cell){cell.addEventListener('click',function(){
-    selectObj(cell.getAttribute('data-cat'),{file:cell.getAttribute('data-file'),name:cell.getAttribute('data-name'),sound:cell.getAttribute('data-sound')});})});
+  var token=++gridToken,grid=$('grid'),idx=0,BATCH=32;
+  grid.innerHTML='';
+  function appendBatch(){
+    if(token!==gridToken)return;
+    var html='',n=0;
+    while(idx<items.length&&n<BATCH){
+      var it=items[idx++];n++;
+      html+=it.html||cellHTML(it.cat,it.o);
+    }
+    if(html)grid.insertAdjacentHTML('beforeend',html);
+    bindCells();
+    if(idx<items.length){
+      if(window.requestIdleCallback)requestIdleCallback(appendBatch,{timeout:500});
+      else setTimeout(appendBatch,40);
+    }
+  }
+  appendBatch();
+}
+
+/* ---------- background warm-up (after the menu opens, never entry) ----------
+   Published build: window.__warmAssets preloads the asset chunks
+   (Pro + cards first) one at a time in idle time; the service worker
+   caches them, so later category opens skip the download. Preview:
+   warm the browser cache with the same objects' images. */
+var warmScheduled=false;
+function scheduleWarm(){
+  if(warmScheduled)return;warmScheduled=true;
+  var conn=navigator.connection;
+  if(conn&&conn.saveData)return;
+  var files=[state.selected.file];
+  DATA.pro.slice(0,56).forEach(function(o){files.push(o.file)});
+  DATA.foldedBacks.slice(0,28).forEach(function(o){files.push(o.file)});
+  function go(){
+    if(window.__warmAssets){window.__warmAssets(files);return}
+    var i=0;
+    (function next(){
+      if(i>=files.length)return;
+      var img=new Image();img.decoding='async';
+      try{img.fetchPriority='low'}catch(e){}
+      img.onload=img.onerror=function(){
+        if(window.requestIdleCallback)requestIdleCallback(next,{timeout:800});
+        else setTimeout(next,30)};
+      img.src='assets/'+files[i++];
+    })();
+  }
+  if(window.requestIdleCallback)requestIdleCallback(go,{timeout:2500});
+  else setTimeout(go,1200);
 }
 
 /* ---------- settings ---------- */
@@ -660,12 +753,16 @@ function renderMore(){
 
 /* ---------- photo picker ---------- */
 var photoReturn=null;
-function pickPhoto(){ $('photoInput').click(); }
+function pickPhoto(){var inp=$('photoInput');inp.value='';inp.click()}
 $('photoInput').addEventListener('change',function(e){
   var f=e.target.files&&e.target.files[0];e.target.value='';
-  if(!f)return;
-  photoSave(f,function(){setBgFromBlob(f);if(photoReturn){var cb=photoReturn;photoReturn=null;cb()}});
+  if(!f){photoReturn=null;return}
+  /* show/advance NOW; persistence runs behind, never gates the screen */
+  setBgFromBlob(f);
+  photoSave(f,function(){});
+  if(photoReturn){var cb=photoReturn;photoReturn=null;cb()}
 });
+$('photoInput').addEventListener('cancel',function(){photoReturn=null});
 
 /* ---------- setup ---------- */
 function setupStep(n){
@@ -699,7 +796,7 @@ function setupStep(n){
     $('setupDone').addEventListener('click',finishSetup);
   }
 }
-function finishSetup(){state.setupDone=true;save();renderCats();renderGrid();refreshPreview();show('home')}
+function finishSetup(){state.setupDone=true;save();renderCats();renderGrid();refreshPreview();show('home');scheduleWarm()}
 
 /* ---------- trick mode ---------- */
 var trick={active:false,visible:false,x:0,y:0,vx:0,vy:0,angle:0,angVel:0,w:200,h:200,scale:1,
@@ -884,9 +981,13 @@ function requestMotionPermission(){
     motionInFlight=false;motionState='denied';
   });
 }
-/* Click ONLY, wherever it lands -- never pointerdown/touchstart,
-   which burn the attempt before the valid click gesture arrives. */
-document.addEventListener('click',function(){requestMotionPermission()});
+/* ONLY the Iniciar Truque click asks. The previous build asked on
+   EVERY document click, so the click synthesized when the slide was
+   released popped the iOS prompt mid-unlock-transition, and the
+   Selecionar Imagem click raced the prompt against the photo sheet
+   -- Rodrigo's frozen photo setup. Entry and photo setup now never
+   see the prompt; it appears once the trick is the only thing on
+   screen, and re-asks on every Iniciar Truque tap until granted. */
 $('startBtn').addEventListener('click',function(){
   /* permission FIRST, synchronously inside the real tap, before
      audio or entering the trick can eat the user activation */
@@ -1108,15 +1209,22 @@ function lockSetX(x){
   $('lockText').style.opacity=String(Math.max(0,1-(lockState.max?lockState.x/lockState.max:0)*1.6));
 }
 function unlockApp(){
-  if(lockState.done)return;lockState.done=true;
+  if(lockState.done)return;lockState.done=true;lockState.dragging=false;
   slideUnlockSound();
   var lock=$('lock');lock.classList.add('unlocking');
-  setTimeout(function(){
+  var finished=false;
+  function finish(){
+    if(finished)return;finished=true;
     lock.classList.add('gone');
     if(!state.setupDone){setupStep(2);show('setup')}
-    else show('home');
+    else{show('home');scheduleWarm()}
     lock.classList.remove('unlocking');lockSetX(0);lockState.done=false;
-  },560);
+  }
+  /* whichever lands first; a system sheet interrupting the CSS
+     transition can no longer leave a half-unlocked overlay */
+  lock.addEventListener('transitionend',function h(e){
+    if(e.target!==lock)return;lock.removeEventListener('transitionend',h);finish()});
+  setTimeout(finish,560);
 }
 var lockBtn=$('lockBtn');
 lockBtn.addEventListener('pointerdown',function(e){
@@ -1142,7 +1250,8 @@ lockBtn.addEventListener('pointermove',function(e){
   }
   slideSnd.lastX=lockState.x;slideSnd.lastMoveT=now;
 });
-function lockRelease(){
+function lockRelease(e){
+  if(e&&e.pointerId!=null){try{lockBtn.releasePointerCapture(e.pointerId)}catch(err){}}
   if(!lockState.dragging)return;lockState.dragging=false;
   if(lockState.max&&lockState.x>=lockState.max*0.92){
     lockBtn.style.transition='transform .12s ease-out';lockSetX(lockState.max);
@@ -1158,7 +1267,7 @@ function lockRelease(){
 lockBtn.addEventListener('pointerup',lockRelease);
 lockBtn.addEventListener('pointercancel',lockRelease);
 lockBtn.addEventListener('keydown',function(e){
-  if(e.key==='ArrowRight'||e.key==='Enter'||e.key===' '){requestMotionPermission();unlockAudio();slideCtx();lockSetX(1e9);unlockApp()}
+  if(e.key==='ArrowRight'||e.key==='Enter'||e.key===' '){unlockAudio();slideCtx();lockSetX(1e9);unlockApp()}
 });
 function fitAppHeight(){
   var h=(window.visualViewport&&window.visualViewport.height)||window.innerHeight;
