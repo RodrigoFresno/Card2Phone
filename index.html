@@ -59,7 +59,9 @@ document.addEventListener('DOMContentLoaded',function(){__scan();window.__applyB
 <script src="chunks/chunk-00.js"></script>
 <style>
 *{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html,body{height:100%;background:#0a0a0c;color:#fff;font-family:-apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;overscroll-behavior:none}
+:root{--app-h:100dvh}
+@media (display-mode:standalone){:root{--app-h:calc(100lvh + env(safe-area-inset-top,0px))}}
+html,body{height:var(--app-h,100dvh);background:#0a0a0c;color:#fff;font-family:-apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;overscroll-behavior:none}
 #app{position:fixed;top:0;left:50%;transform:translateX(-50%);width:min(100%,520px);height:var(--app-h,100dvh);overflow:hidden;background:#0a0a0c}
 .view{position:absolute;inset:0;display:none;flex-direction:column}
 .view.on{display:flex}
@@ -1013,6 +1015,20 @@ lockBtn.addEventListener('keydown',function(e){
 });
 function fitAppHeight(){
   var h=(window.visualViewport&&window.visualViewport.height)||window.innerHeight;
+  /* iOS standalone + black-translucent: a pagina sobe pra tras do relogio, mas
+     visualViewport/innerHeight voltam SEM a faixa do status (tela - safe-area-top),
+     entao o #app nascia curto e sobrava faixa preta. Altura fisica cheia =
+     viewport + safe-area-top, limitada a altura real da tela (screen). */
+  var standalone=window.navigator.standalone===true||(window.matchMedia&&window.matchMedia('(display-mode: standalone)').matches);
+  if(h&&standalone&&document.body){
+    var probe=document.createElement('div');
+    probe.style.cssText='position:fixed;top:0;left:0;padding-top:env(safe-area-inset-top,0px);visibility:hidden;pointer-events:none';
+    document.body.appendChild(probe);
+    var safeTop=parseFloat(getComputedStyle(probe).paddingTop)||0;
+    probe.remove();
+    var phys=window.innerWidth>window.innerHeight?Math.min(screen.width,screen.height):Math.max(screen.width,screen.height);
+    h=Math.max(h,Math.min(h+safeTop,phys||h+safeTop));
+  }
   if(h)document.documentElement.style.setProperty('--app-h',Math.round(h)+'px');
 }
 fitAppHeight();
