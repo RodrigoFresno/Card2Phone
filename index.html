@@ -704,7 +704,7 @@ function finishSetup(){state.setupDone=true;save();renderCats();renderGrid();ref
 /* ---------- trick mode ---------- */
 var trick={active:false,visible:false,x:0,y:0,vx:0,vy:0,angle:0,angVel:0,w:200,h:200,scale:1,
   lastVanish:0,dragging:false,dragDX:0,dragDY:0,lastPX:0,lastPY:0,lastPT:0,raf:0,lastT:0,
-  gx:0,gy:0,faceDown:false};
+  gx:0,gy:0,gxT:0,gyT:0,faceDown:false,contact:{l:false,r:false,t:false,b:false}};
 function stageSize(){var r=$('app').getBoundingClientRect();return{w:r.width,h:r.height,left:r.left,top:r.top}}
 function sizeTrickObj(){
   var img=$('trickImg'),st=stageSize();
@@ -725,6 +725,7 @@ function appear(){
   var st=stageSize();
   trick.visible=true;trick.x=st.w/2;trick.y=st.h/2;trick.vx=(Math.random()-0.5)*60;trick.vy=0;
   trick.angle=(Math.random()-0.5)*14;trick.angVel=0;trick.scale=0.55;
+  trick.contact={l:false,r:false,t:false,b:false};
   var el=$('trickObj');el.style.display='block';el.style.opacity='0';
   var t0=performance.now();
   (function pop(t){var p=Math.min(1,(t-t0)/260);var e=1-Math.pow(1-p,3);
@@ -737,27 +738,104 @@ function vanish(){
   trick.visible=false;trick.dragging=false;trick.lastVanish=performance.now();
   $('trickObj').style.display='none';
 }
+/* ---------- heavy-object physics ----------
+   The kick Rodrigo felt came from the old model: restitution 0.55
+   (the object bounced back at 55% of impact speed, like a ball),
+   no contact friction and no resting state, so it kept re-hitting
+   the wall it was resting on. A real coin/card inside the phone is
+   HEAVY: strong gravity, an almost dead thud on impact (pum), at
+   most one small heavy re-bounce, then it settles in the corner.
+   - Gravity 2400 px/s^2 both axes (was 1500, vertical weakened
+     x0.85), exact tilt vector sin(gamma)/sin(beta), magnitude
+     capped at 1g, sensor-smoothed (tau 35ms) so jitter never
+     kicks it. Same gravity for every object; cards only get a
+     bit more air drag / friction than metal, still heavy.
+   - Restitution 0.10 metal / 0.06 paper (was 0.55), and below
+     150 px/s impact there is NO bounce at all: resting contact.
+   - Contact friction: static mu 0.22/0.38 holds it in the corner
+     until the tilt is real, kinetic mu 0.16/0.30 bleeds the slide.
+     On a hard impact the tangential speed also loses ~30-40%.
+   - Rotation has inertia: spin only from impacts (x0.0035, was
+     x0.01 plus continuous in-air coupling), capped, damped fast.
+   - Impact sound unchanged, fired only above 110 px/s with volume
+     by impact force: pum, pum (weaker), settled. No chatter.
+   Integrated in 120Hz substeps so fast falls hit cleanly. */
+var PHYS={
+  metal:{rest:0.10,tang:0.72,drag:0.12,muS:0.22,muK:0.16,angDrag:2.2,spin:0.0035},
+  paper:{rest:0.06,tang:0.60,drag:0.55,muS:0.38,muK:0.30,angDrag:3.5,spin:0.0025}
+};
+function physParams(){return state.selected.sound==='metal'?PHYS.metal:PHYS.paper}
+function frictionAccel(at,vt,gn,P){
+  if(Math.abs(vt)<10&&Math.abs(at)<=P.muS*gn)return 0; /* static friction holds */
+  var dir=vt!==0?(vt>0?1:-1):(at>0?1:-1);
+  return at-dir*P.muK*gn; /* kinetic friction bleeds the slide */
+}
+function impact(axis,dir,P){
+  var vn=(axis==='x'?trick.vx:trick.vy)*dir; /* speed into the wall */
+  if(vn<=0)return;
+  var vt=axis==='x'?trick.vy:trick.vx;
+  if(vn>110)hitSound(state.selected.sound,Math.min(1,vn/1100));
+  var nv=0,nt=vt;
+  if(vn>150){ /* hard hit: one small heavy re-bounce, energy mostly lost */
+    nv=-dir*vn*P.rest;
+    nt=vt*P.tang;
+    trick.angVel=Math.max(-140,Math.min(140,
+      trick.angVel+(axis==='x'?-dir:dir)*vt*P.spin));
+  }
+  if(axis==='x'){trick.vx=nv;trick.vy=nt}else{trick.vy=nv;trick.vx=nt}
+}
+function physStep(h,st){
+  var P=physParams(),hw=trick.w/2,hh=trick.h/2,c=trick.contact;
+  var ax=trick.gx,ay=trick.gy;
+  var blockX=(c.r&&ax>0)||(c.l&&ax<0);
+  var blockY=(c.b&&ay>0)||(c.t&&ay<0);
+  if(blockY){ /* resting on floor/ceiling: wall cancels normal gravity */
+    if((c.b&&trick.vy>0)||(c.t&&trick.vy<0))trick.vy=0;
+    if(!blockX){
+      if(Math.abs(trick.vx)<10&&Math.abs(ax)<=P.muS*Math.abs(trick.gy))trick.vx=0;
+      ax=frictionAccel(ax,trick.vx,Math.abs(trick.gy),P);
+    }
+    ay=0;
+  }
+  if(blockX){ /* resting on a side wall */
+    if((c.r&&trick.vx>0)||(c.l&&trick.vx<0))trick.vx=0;
+    if(!blockY){
+      if(Math.abs(trick.vy)<10&&Math.abs(ay)<=P.muS*Math.abs(trick.gx))trick.vy=0;
+      ay=frictionAccel(ay,trick.vy,Math.abs(trick.gx),P);
+    }
+    ax=0;
+  }
+  trick.vx+=ax*h;trick.vy+=ay*h;
+  var dr=Math.exp(-P.drag*h);trick.vx*=dr;trick.vy*=dr;
+  var sp=Math.hypot(trick.vx,trick.vy);
+  if(sp>1900){trick.vx*=1900/sp;trick.vy*=1900/sp}
+  trick.x+=trick.vx*h;trick.y+=trick.vy*h;
+  trick.angle+=trick.angVel*h;
+  trick.angVel*=Math.exp(-P.angDrag*h);
+  if(Math.abs(trick.angVel)<0.5)trick.angVel=0;
+  c.l=c.r=c.t=c.b=false;
+  if(trick.x<=hw+0.5){trick.x=Math.max(hw,trick.x);c.l=true;impact('x',-1,P)}
+  if(trick.x>=st.w-hw-0.5){trick.x=Math.min(st.w-hw,trick.x);c.r=true;impact('x',1,P)}
+  if(trick.y<=hh+0.5){trick.y=Math.max(hh,trick.y);c.t=true;impact('y',-1,P)}
+  if(trick.y>=st.h-hh-0.5){trick.y=Math.min(st.h-hh,trick.y);c.b=true;impact('y',1,P)}
+}
 function physics(t){
   if(!trick.active)return;
   var dt=Math.min(0.033,(t-trick.lastT)/1000||0.016);trick.lastT=t;
   if(trick.visible&&!trick.dragging){
-    var st=stageSize(),hw=trick.w/2,hh=trick.h/2;
-    trick.vx+=trick.gx*dt;trick.vy+=trick.gy*dt;
-    trick.vx*=0.995;trick.vy*=0.995;
-    trick.x+=trick.vx*dt;trick.y+=trick.vy*dt;
-    trick.angle+=trick.angVel*dt;trick.angVel*=0.96;
-    trick.angVel+=(trick.vx*0.002)*dt*60*0.016;
-    if(trick.x<hw){trick.x=hw;if(trick.vx<0){hitSound(state.selected.sound,Math.min(1,Math.abs(trick.vx)/700));trick.vx=-trick.vx*0.55;trick.angVel+=trick.vy*0.01}}
-    if(trick.x>st.w-hw){trick.x=st.w-hw;if(trick.vx>0){hitSound(state.selected.sound,Math.min(1,Math.abs(trick.vx)/700));trick.vx=-trick.vx*0.55;trick.angVel-=trick.vy*0.01}}
-    if(trick.y<hh){trick.y=hh;if(trick.vy<0){hitSound(state.selected.sound,Math.min(1,Math.abs(trick.vy)/700));trick.vy=-trick.vy*0.55;trick.angVel-=trick.vx*0.01}}
-    if(trick.y>st.h-hh){trick.y=st.h-hh;if(trick.vy>0){hitSound(state.selected.sound,Math.min(1,Math.abs(trick.vy)/700));trick.vy=-trick.vy*0.55;trick.angVel+=trick.vx*0.01}}
+    var st=stageSize();
+    var k=1-Math.exp(-dt/0.035); /* smooth the sensor, keep it responsive */
+    trick.gx+=(trick.gxT-trick.gx)*k;
+    trick.gy+=(trick.gyT-trick.gy)*k;
+    var steps=Math.max(1,Math.ceil(dt/0.00834)),h=dt/steps;
+    for(var i=0;i<steps;i++)physStep(h,st);
     drawTrick();
   }
   trick.raf=requestAnimationFrame(physics);
 }
 function enterTrick(){
   pointers={};gesture=null;downInfo=null;lastTwoTap=0;
-  trick.active=true;trick.visible=false;trick.lastVanish=0;trick.gx=0;trick.gy=0;trick.faceDown=false;
+  trick.active=true;trick.visible=false;trick.lastVanish=0;trick.gx=0;trick.gy=0;trick.gxT=0;trick.gyT=0;trick.faceDown=false;trick.contact={l:false,r:false,t:false,b:false};
   var img=$('trickImg');setAsset(img,state.selected.file);img.alt=state.selected.name;
   $('trickObj').style.display='none';
   if(!bgURL)$('trick').style.background="#0a0a0c url("+A('background_dark@2x.webp')+") center/cover no-repeat";
@@ -819,9 +897,11 @@ window.addEventListener('deviceorientation',function(e){
   motionState='granted'; /* real events: permission is in hand */
   if(!trick.active)return;
   var gamma=e.gamma||0,beta=e.beta||0;
-  var G=1500;
-  trick.gx=Math.sin(gamma*Math.PI/180)*G;
-  trick.gy=Math.sin(beta*Math.PI/180)*G*0.85;
+  var G=2400; /* strong, same on both axes: heavy, not floaty */
+  var sx=Math.sin(gamma*Math.PI/180),sy=Math.sin(beta*Math.PI/180);
+  var m=Math.hypot(sx,sy);
+  if(m>1){sx/=m;sy/=m} /* gravity magnitude never exceeds 1g */
+  trick.gxT=sx*G;trick.gyT=sy*G; /* physics() smooths toward this */
   if(state.settings.flip){
     if(Math.abs(beta)>150)trick.faceDown=true;
     else if(trick.faceDown&&Math.abs(beta)<80){trick.faceDown=false;if(!trick.visible)appear()}
@@ -929,7 +1009,10 @@ trickEl.addEventListener('pointermove',function(e){
   if(Math.hypot(px-downInfo.x,py-downInfo.y)>12)downInfo.moved=true;
   if(trick.dragging&&trick.visible){
     var now=performance.now(),dt=Math.max(1,now-trick.lastPT)/1000;
-    trick.vx=(px-trick.lastPX)/dt;trick.vy=(py-trick.lastPY)/dt;
+    trick.vx=trick.vx*0.55+((px-trick.lastPX)/dt)*0.45;
+    trick.vy=trick.vy*0.55+((py-trick.lastPY)/dt)*0.45;
+    var dsp=Math.hypot(trick.vx,trick.vy);
+    if(dsp>1600){trick.vx*=1600/dsp;trick.vy*=1600/dsp}
     trick.lastPX=px;trick.lastPY=py;trick.lastPT=now;
     trick.x=px-trick.dragDX;trick.y=py-trick.dragDY;
     trick.angle+=trick.vx*0.0006;
